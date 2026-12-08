@@ -65,9 +65,40 @@ Failures are reported per file; successful runs populate `2DOutput/` and optiona
 
 ---
 
+### Option C — very large datasets (vectorized, `fast_2d_histogram.py`)
+
+`fast_2d_histogram.compute_avg_density(cif)` returns the same `Avg_Density` as `2D_Histogram.main`, ~100× faster. It uses the same grid, distance metric, bins and LJ table (read from `2D_Histogram.py`), with a vectorized nearest-atom search. Grid points whose nearest atom lies beyond the MDAnalysis tree cutoff (half the shortest cell length) get the original per-point search replayed, so results stay identical to `2D_Histogram.py`. The reader also accepts CIFs whose first line is free text instead of `data_…` (e.g. "geometry optimzed in LAMMPS"), which `ase.io.read` rejects.
+
+Check agreement with the original on any set of CIFs:
+
+```bash
+python validate_fast_vs_original.py --list cifs.txt --max-grid 250000 --workers 24
+```
+
+Per-folder driver (one SLURM array task per folder) and merge:
+
+```bash
+python run_dataset_folder.py --cif-dir /path/1M_MOFs_7 --out-dir RUN --workers 24
+python merge_dataset_shards.py --out-dir RUN          # add --csv for one (very large) CSV
+```
+
+Outputs: `RUN/features/<folder>.parquet` (`MOF_name` + `feature_*`, same order as `mof_2d_features.py`; `--layout legacy` for the old order) and `RUN/index/<folder>.csv` (status, atoms, grid points, `all_zero_charge`, time per CIF).
+
+---
+
 ## 3. Base feature table — all `.npy` → one CSV (`mof_2d_features.py`)
 
-`mof_2d_features.py` writes **exactly one** CSV: every MOF row and every column `feature_0` … `feature_{N-1}` (Fortran-flattened `Avg_Density` order). It does **not** prune columns and does **not** split by train/validation/test — that is step 3.5.
+### Feature order
+
+`Avg_Density` (shape `(n_d*n_y, 3)`, columns Q / ε / σ) is flattened by `mof_2d_features.flatten_avg_density`.
+The default, `layout="published"`, matches the published data (`matched_MOFs_train.csv`, `feature_map_published.csv`):
+`[Q | ε | σ]`, and inside each channel the parameter bin is the outer loop and the distance bin the inner loop
+(`feature_k`, k = c·1480 + y·20 + d). Before 2026-12-08 the code used `Avg_Density.ravel(order="F")`
+(`layout="legacy"`: distance outer, parameter inner; only needed to re-create tables made with that version).
+`feature_map.csv` gives, for every `feature_k`, its channel (`q`, `eps`, `sig`), parameter-bin value and distance-bin
+centre (Å); regenerate it with `python feature_map.py` (add `--layout legacy` for the old order).
+
+`mof_2d_features.py` writes **exactly one** CSV: every MOF row and every column `feature_0` … `feature_{N-1}` (order of `mof_2d_features.flatten_avg_density`; see *Feature order* above). It does **not** prune columns and does **not** split by train/validation/test — that is step 3.5.
 
 ```bash
 python mof_2d_features.py \
@@ -225,6 +256,72 @@ Use scikit-learn, PyTorch, JAX, or any other stack: train/validate/test directly
 
 ---
 
+## 7. Prediction: feature table → NumPy arrays (`make_ml_arrays.py`)
+
+Use this to feed 2D-IPH features to a trained model, e.g. for the ~1M MOF database
+(`MOF_2D_features_all.parquet` from `merge_dataset_shards.py`) or any table written by `mof_2d_features.py`.
+It reads a parquet or CSV with `MOF_name` + `feature_0 … feature_4439` (**published layout**, see *Feature order*)
+and writes:
+
+| File | Content |
+|------|---------|
+| `OUT_X.npy` | feature matrix, shape `(n_mofs, n_features)`, float32 by default (`--dtype float64`) |
+| `OUT_names.csv` | `MOF_name` of each row of `X`, same order |
+| `OUT_columns.json` | the feature columns used, in order: **the model's input schema** |
+| `OUT_missing.csv` / `OUT_ambiguous.csv` | only if requested MOFs were not found / matched several files |
+
+Rows are streamed and `X` is written as a memory-mapped `.npy`, so the full 1M-MOF table never has to fit in RAM.
+
+**Rule:** a model must receive the *same columns in the same order* it was trained with. Save the column list once,
+at training time, keep it next to the model, and pass it at every prediction.
+
+**Step 1: at training time, fix the columns** (run on the training table only):
+
+```bash
+python make_ml_arrays.py --features train_features.parquet --out-prefix train \
+    --zero-tol 0 --min-std 0.001        # drop all-zero columns and columns with std < 0.001
+# -> train_X.npy, train_names.csv, train_columns.json   (keep train_columns.json with the model)
+```
+
+`--zero-tol` drops columns whose values are all `|x| <= tol`; `--min-std` drops columns whose standard
+deviation (ddof=1) is below the threshold. Omit both to keep all 4440 features.
+
+**Step 2: at prediction time, reuse the columns:**
+
+```bash
+python make_ml_arrays.py --features MOF_2D_features_all.parquet --out-prefix pred \
+    --columns train_columns.json \
+    --mof-list mofs_to_predict.csv      # optional: CSV with a MOF_name column; rows come out in this order
+```
+
+**Step 3: load and predict:**
+
+```python
+import json, numpy as np, pandas as pd
+
+X = np.load("pred_X.npy", mmap_mode="r")          # (n_mofs, n_features); mmap: no full load into RAM
+names = pd.read_csv("pred_names.csv")["MOF_name"]
+assert json.load(open("pred_columns.json")) == json.load(open("train_columns.json"))
+
+# model = joblib.load("model.joblib")              # any model trained on train_X.npy
+# y = np.concatenate([model.predict(X[i:i + 100_000]) for i in range(0, len(X), 100_000)])
+# pd.DataFrame({"MOF_name": names, "prediction": y}).to_csv("predictions.csv", index=False)
+```
+
+If the model also takes adsorption-condition inputs (e.g. `LPD, PLD, SA_grav, VF, …, fugacity`), join them on
+`MOF_name` using `pred_names.csv` and append them to `X` in the same order as at training time.
+
+**MOF names and supercells.** Files in the MOF database carry a supercell tag (`…_1x1x1`, `…_2x2x1`); names in
+label/published tables usually do not. `--strip-supercell` matches names without the tag. A few thousand MOFs
+exist in more than one supercell (e.g. `_1x1x1` and `_2x2x2`); their histograms differ, and the published data
+does not consistently use the smaller one. By default such names stop the run and are listed in
+`OUT_ambiguous.csv`; give full file names for them (best), or pass `--on-ambiguous smallest`.
+
+Quick check that everything is in the expected layout: each row of the full 4440-feature `X` sums to ≈3.0
+(each of the Q, ε, σ channels sums to 1).
+
+---
+
 ## File map
 
 | Piece | Role |
@@ -232,7 +329,12 @@ Use scikit-learn, PyTorch, JAX, or any other stack: train/validate/test directly
 | `2D_Histogram.py` | Physics / binning; single-structure entry point |
 | `PerodicKDtree_NAMD.py` | Periodic neighbor search used by the histogram |
 | `batch_cif_2d.py` | Batch CIF → `2DOutput/` (+ optional `npys/`) |
-| `mof_2d_features.py` | All `.npy` → **one** full MOF × feature CSV |
+| `fast_2d_histogram.py` | Vectorized `Avg_Density`, identical to `2D_Histogram.py`, ~100× faster |
+| `run_dataset_folder.py` / `merge_dataset_shards.py` | Large datasets: one folder of CIFs → parquet shard; merge shards |
+| `validate_fast_vs_original.py` | Checks `fast_2d_histogram.py` against `2D_Histogram.py` |
+| `mof_2d_features.py` | All `.npy` → **one** full MOF × feature CSV; `flatten_avg_density` defines the feature order |
+| `feature_map.py` / `feature_map.csv` | `feature_k` → (channel, parameter value, distance) |
+| `make_ml_arrays.py` | Feature table → NumPy arrays (`X`, names, column schema) for training / prediction |
 | `prune_feature_columns.py` | Prune columns on full CSV → three split CSVs (`*_training`, `*_validation`, `*_test`) |
 | `build_ml_ready_data.py` | Recommended split-wise builder: pruned features + `Data_to_predict/*_base.csv` → `ml_ready_*.csv` |
 | `extract_mof_split_lists.py` | Optional: unique `MOF_name` lists per split file |

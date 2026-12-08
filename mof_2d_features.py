@@ -3,7 +3,7 @@
 Build a single, ordered per-MOF table from flattened 2D-histogram .npy files.
 
 One row per MOF; columns are MOF_name (or custom id column) and feature_0..feature_{n-1}
-in fixed order (Fortran-flattened vector, matching the saved Avg_Density arrays).
+in fixed order given by flatten_avg_density (default: the layout of the published dataset).
 
 Writes exactly one CSV (all features). Pruning and train/val/test splits are handled by
 prune_feature_columns.py. This module does not read label files — use
@@ -21,6 +21,30 @@ import numpy as np
 import pandas as pd
 
 
+N_PARAM_BINS = 74  # len(eps_bin_means_manually_define) in 2D_Histogram.py (q / eps / sigma bins)
+LAYOUTS = ("published", "legacy")
+
+
+def flatten_avg_density(arr: np.ndarray, layout: str = "published", n_y: int = N_PARAM_BINS) -> np.ndarray:
+    """Flatten Avg_Density (shape (n_d * n_y, 3), rows = distance-outer / parameter-inner,
+    columns [Q, eps, sigma]) into the feature vector.
+
+    layout="published": [Q | eps | sigma]; inside each channel the parameter bin is the outer
+        loop and the distance bin the inner loop, i.e. index = c*n_d*n_y + y*n_d + d.
+        This is the order of the published data (matched_MOFs_train.csv, feature_map_published.csv).
+    layout="legacy": arr.ravel(order="F"), i.e. index = c*n_d*n_y + d*n_y + y
+        (the order used by this repo before 2026-12-08; MOFMinE run of 2026-12-02).
+    """
+    arr = np.asarray(arr)
+    if layout == "legacy":
+        return arr.ravel(order="F")
+    if layout != "published":
+        raise ValueError(f"layout must be one of {LAYOUTS}, got {layout!r}")
+    if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] % n_y:
+        raise ValueError(f"Avg_Density must have shape (n_d*{n_y}, 3), got {arr.shape}")
+    return arr.reshape(-1, n_y, 3).ravel(order="F")
+
+
 def normalize_mof_key(name: str, strip_chg: bool = True) -> str:
     s = str(name).strip()
     if s.lower().endswith(".cif"):
@@ -30,16 +54,16 @@ def normalize_mof_key(name: str, strip_chg: bool = True) -> str:
     return s
 
 
-def load_histogram_npys_flat(folder: Path, strip_chg: bool = True) -> Dict[str, np.ndarray]:
+def load_histogram_npys_flat(folder: Path, strip_chg: bool = True, layout: str = "published") -> Dict[str, np.ndarray]:
     out: Dict[str, np.ndarray] = {}
     for path in sorted(folder.glob("*.npy")):
         key = normalize_mof_key(path.stem, strip_chg=strip_chg)
         arr = np.load(path)
-        out[key] = np.asarray(arr).ravel(order="F")
+        out[key] = flatten_avg_density(arr, layout=layout)
     return out
 
 
-def load_histogram_2doutput(root: Path, strip_chg: bool = True) -> Dict[str, np.ndarray]:
+def load_histogram_2doutput(root: Path, strip_chg: bool = True, layout: str = "published") -> Dict[str, np.ndarray]:
     out: Dict[str, np.ndarray] = {}
     if not root.is_dir():
         return out
@@ -51,7 +75,7 @@ def load_histogram_2doutput(root: Path, strip_chg: bool = True) -> Dict[str, np.
             continue
         key = normalize_mof_key(sub.name, strip_chg=strip_chg)
         arr = np.load(npy)
-        out[key] = np.asarray(arr).ravel(order="F")
+        out[key] = flatten_avg_density(arr, layout=layout)
     return out
 
 
@@ -86,8 +110,9 @@ def build_from_npys(
     strip_chg: bool = True,
     mof_column: str = "MOF_name",
     feature_prefix: str = "feature_",
+    layout: str = "published",
 ) -> pd.DataFrame:
-    hist = load_histogram_npys_flat(npy_folder, strip_chg=strip_chg)
+    hist = load_histogram_npys_flat(npy_folder, strip_chg=strip_chg, layout=layout)
     return histogram_dict_to_dataframe(hist, mof_column=mof_column, feature_prefix=feature_prefix)
 
 
@@ -96,8 +121,9 @@ def build_from_2doutput(
     strip_chg: bool = True,
     mof_column: str = "MOF_name",
     feature_prefix: str = "feature_",
+    layout: str = "published",
 ) -> pd.DataFrame:
-    hist = load_histogram_2doutput(twod_root, strip_chg=strip_chg)
+    hist = load_histogram_2doutput(twod_root, strip_chg=strip_chg, layout=layout)
     return histogram_dict_to_dataframe(hist, mof_column=mof_column, feature_prefix=feature_prefix)
 
 
@@ -116,7 +142,7 @@ def save_feature_table(
             "n_mofs": int(len(df)),
             "n_features": len(feat_cols),
             "feature_columns": feat_cols,
-            "output_csv": str(out_csv.resolve()),
+            "output_csv": out_csv.name,
         }
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         with open(manifest_path, "w") as f:
@@ -132,6 +158,8 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, default=None, help="Optional JSON sidecar with column metadata.")
     parser.add_argument("--mof-column", type=str, default="MOF_name")
     parser.add_argument("--feature-prefix", type=str, default="feature_")
+    parser.add_argument("--layout", choices=LAYOUTS, default="published",
+                        help="Feature order (default: published dataset order; see flatten_avg_density).")
     parser.add_argument("--keep-chg-suffix", action="store_true", help="Do not strip trailing _CHG from stems.")
     args = parser.parse_args()
 
@@ -140,10 +168,12 @@ def main() -> None:
 
     if args.histogram_mode == "npys":
         folder = args.npy_folder if args.npy_folder.is_absolute() else root / args.npy_folder
-        df = build_from_npys(folder, strip_chg=strip_chg, mof_column=args.mof_column, feature_prefix=args.feature_prefix)
+        df = build_from_npys(folder, strip_chg=strip_chg, mof_column=args.mof_column, feature_prefix=args.feature_prefix,
+                            layout=args.layout)
     else:
         twod = args.twod_output_root if args.twod_output_root.is_absolute() else root / args.twod_output_root
-        df = build_from_2doutput(twod, strip_chg=strip_chg, mof_column=args.mof_column, feature_prefix=args.feature_prefix)
+        df = build_from_2doutput(twod, strip_chg=strip_chg, mof_column=args.mof_column, feature_prefix=args.feature_prefix,
+                            layout=args.layout)
 
     if df.empty or (len(df.columns) == 1 and args.mof_column in df.columns):
         print("No histogram vectors loaded — check folder path.", file=sys.stderr)
